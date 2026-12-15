@@ -111,4 +111,4 @@ Keep hardware mappings and behavior claims tied to verified source or measuremen
 
 ## License
 
-No license was present in the supplied project and ownership of all code/assets was not established. This release copy therefore does not declare an open-source license. The project owner should select and add a license after confirming ownership and third-party terms.
+This project is licensed under the MIT License; see [LICENSE](LICENSE). Third-party libraries retain their own licenses and are not relicensed by this project.
