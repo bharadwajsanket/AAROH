@@ -88,9 +88,10 @@ WebServer server(80);
 #define MOTOR_PWM_RESOLUTION 8
 
 // Balanced speed: enough torque to move rover weight without brownout
-// Drive speed 200 (160 stalls under L298N drop); full 255 torque for turns
-int MAX_SPEED = 160;
-int TURN_SPEED = 255;
+// Defaults: forward 210 PWM, reverse 160 PWM, turn 220 PWM (8-bit max 255).
+int MAX_SPEED = 210;
+int REVERSE_SPEED = 160; // Preserve the existing reverse-speed default.
+int TURN_SPEED = 220;
 
 // Responsive ramping
 const int RAMP_STEP = 60;
@@ -115,8 +116,9 @@ const int GAS_CLEAR_LEVEL = 1650;
 float SAFE_DISTANCE = 40;
 const float SIDE_SAFE_DISTANCE = 20.0;
 const unsigned long MEAS_STALE_MS = 2500;
-const unsigned long AUTO_TURN_MS = 380; // Initial timed pivot; verify by a fresh scan.
-const unsigned long AUTO_TURN_SETTLE_MS = 150;
+const unsigned long AUTO_UTURN_MS = 950; // Initial timed 180-degree pivot estimate; calibrate on the rover.
+const unsigned long AUTO_VERIFY_SETTLE_MS = 150;
+const unsigned long AUTO_LINK_TIMEOUT_MS = 1500;
 const char* const AAROH_VERSION = "22.5.4";
 
 bool radarSweepEnabled = true;
@@ -146,10 +148,7 @@ bool echoTimeout = true;
 
 struct ObstacleDecision {
   bool centerBlocked;
-  bool leftBlocked;
-  bool rightBlocked;
   bool valid;
-  int preferredTurn; // -1=left, 1=right, 0=none/rescan
 };
 
 float leftDistance = -1;
@@ -161,11 +160,8 @@ unsigned long rightMeasMs = 0;
 bool leftValid = false;
 bool centerValid = false;
 bool rightValid = false;
-int lastTurnDir = 0; // -1=left, 1=right, 0=none
-int lastFailedTurnDir = 0;
-int failedTurnAttempts = 0;
-bool autoFailedLatch = false;
-unsigned long lastTurnTime = 0;
+bool autoUTurnConsumed = false;
+unsigned long lastDashboardContact = 0;
 float currentDistance = 400.0;
 int currentServoAngle = CENTER_ANGLE;
 int lastMeasuredAngle = CENTER_ANGLE;
@@ -459,8 +455,8 @@ void moveBackward() {
   robotStatus = "MOVING BACKWARD";
 
   setDrive(
-    -(MAX_SPEED + LEFT_TRIM),
-    -(MAX_SPEED + RIGHT_TRIM)
+    -(REVERSE_SPEED + LEFT_TRIM),
+    -(REVERSE_SPEED + RIGHT_TRIM)
   );
 }
 
@@ -805,10 +801,15 @@ bool serviceRobot(unsigned long duration) {
 
     updateWarning();
 
-    if (systemWarning || !automaticMode) {
-
+    if (systemWarning || !automaticMode ||
+        millis() - lastDashboardContact > AUTO_LINK_TIMEOUT_MS) {
+      bool linkLost = automaticMode &&
+                      millis() - lastDashboardContact > AUTO_LINK_TIMEOUT_MS;
       stopMotors();
-
+      if (linkLost) {
+        automaticMode = false;
+        robotStatus = "CONNECTION LOST";
+      }
       return false;
     }
 
@@ -879,103 +880,14 @@ void updateRadarSweep() {
   }
 }
 
-// Authoritative three-zone obstacle evaluation
-ObstacleDecision evaluateObstacles(bool manualModeCheck) {
-  ObstacleDecision res = {false, false, false, false, 0};
+// Manual forward interlock only uses a fresh centre reading. AUTO performs its
+// own direct front measurement and fails closed on invalid or timed-out echoes.
+ObstacleDecision evaluateObstacles() {
   unsigned long now = millis();
-
-  bool cFresh = centerValid && (now - centerMeasMs <= MEAS_STALE_MS);
-  bool lFresh = leftValid && (now - leftMeasMs <= MEAS_STALE_MS);
-  bool rFresh = rightValid && (now - rightMeasMs <= MEAS_STALE_MS);
-
-  if (manualModeCheck) {
-    // Manual safety: only valid centre-zone <= 40 cm blocks forward; side zones do not block
-    res.centerBlocked = (cFresh && centerDistance <= SAFE_DISTANCE);
-    res.valid = cFresh;
-    return res;
-  }
-
-  // Autonomous: invalid/stale centre reading is never treated as clear
-  res.centerBlocked = (!cFresh || centerDistance <= SAFE_DISTANCE);
-  res.leftBlocked = (!lFresh || leftDistance <= SIDE_SAFE_DISTANCE);
-  res.rightBlocked = (!rFresh || rightDistance <= SIDE_SAFE_DISTANCE);
-  res.valid = (cFresh && lFresh && rFresh);
-
-  if (!res.leftBlocked && !res.rightBlocked) {
-    // Hysteresis to prevent rapid left/right oscillation
-    if (lastTurnDir != 0 && (now - lastTurnTime) < 2000) {
-      if (lastTurnDir == -1 && (rightDistance - leftDistance) < 10.0) res.preferredTurn = -1;
-      else if (lastTurnDir == 1 && (leftDistance - rightDistance) < 10.0) res.preferredTurn = 1;
-      else res.preferredTurn = (leftDistance >= rightDistance) ? -1 : 1;
-    } else {
-      res.preferredTurn = (leftDistance >= rightDistance) ? -1 : 1;
-    }
-  } else if (!res.leftBlocked) {
-    res.preferredTurn = -1;
-  } else if (!res.rightBlocked) {
-    res.preferredTurn = 1;
-  } else {
-    res.preferredTurn = 0;
-  }
-
-  return res;
-}
-
-int bestClearAngle = CENTER_ANGLE;
-float bestClearDist = 0;
-
-bool scanSides() {
-  // A scan owns the scanner until all angles are sampled. Never use moving-sweep
-  // values to select a route, and clear all previous sweep data first.
-  stopMotors();
-  robotStatus = "SCANNING ROUTE";
-  leftDistance = centerDistance = rightDistance = -1;
-  leftValid = centerValid = rightValid = false;
-
-  float leftSamples[5], centerSamples[3], rightSamples[5];
-  int leftCount = 0, centerCount = 0, rightCount = 0;
-  unsigned long leftStamp = 0, centerStamp = 0, rightStamp = 0;
-  const int scanAngles[] = {15, 30, 45, 60, 75, 85, 90, 95, 105, 120, 135, 150, 165};
-  const int scanCount = sizeof(scanAngles) / sizeof(scanAngles[0]);
-
-  for (int i = 0; i < scanCount; ++i) {
-    int a = scanAngles[i];
-    setScannerAngle(a, "AUTO_SCAN");
-    if (!serviceRobot(150)) return false;
-    float d = getDistance();
-    unsigned long measuredAt = millis();
-    bool ok = !echoTimeout && d > 0.0 && d <= 400.0;
-    if (!ok) continue;
-
-    // Calibrated orientation in this sketch: high angles face rover-left,
-    // low angles face rover-right (LEFT_ANGLE=175, RIGHT_ANGLE=5).
-    if (a >= 105 && a <= 165 && leftCount < 5) {
-      leftSamples[leftCount++] = d; leftStamp = measuredAt;
-    } else if (a >= 85 && a <= 95 && centerCount < 3) {
-      centerSamples[centerCount++] = d; centerStamp = measuredAt;
-    } else if (a >= 15 && a <= 75 && rightCount < 5) {
-      rightSamples[rightCount++] = d; rightStamp = measuredAt;
-    }
-  }
-
-  // Median resists isolated echoes. Require >=3/5 side samples and all three
-  // centre samples; missing echoes never count as clear.
-  auto median = [](float* values, int count) -> float {
-    for (int i = 0; i < count; ++i)
-      for (int j = i + 1; j < count; ++j)
-        if (values[j] < values[i]) { float t = values[i]; values[i] = values[j]; values[j] = t; }
-    return values[count / 2];
-  };
-  if (leftCount >= 3) { leftDistance = median(leftSamples, leftCount); leftValid = true; leftMeasMs = leftStamp; }
-  if (centerCount == 3) { centerDistance = median(centerSamples, centerCount); centerValid = true; centerMeasMs = centerStamp; }
-  if (rightCount >= 3) { rightDistance = median(rightSamples, rightCount); rightValid = true; rightMeasMs = rightStamp; }
-
-  setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
-  if (!serviceRobot(150)) return false;
-  Serial.print("ZONE SCAN -> L:"); Serial.print(leftValid ? String(leftDistance, 1) : "INV");
-  Serial.print(" C:"); Serial.print(centerValid ? String(centerDistance, 1) : "INV");
-  Serial.print(" R:"); Serial.println(rightValid ? String(rightDistance, 1) : "INV");
-  return true;
+  bool centerFresh = centerValid && (now - centerMeasMs <= MEAS_STALE_MS);
+  ObstacleDecision result = {centerFresh && centerDistance <= SAFE_DISTANCE,
+                             centerFresh};
+  return result;
 }
 
 // =======================================================
@@ -983,122 +895,73 @@ bool scanSides() {
 // =======================================================
 
 void autonomousNavigation() {
-
-  if (systemWarning || !automaticMode || autoFailedLatch) {
-
+  if (systemWarning || !automaticMode) {
     stopMotors();
-    if (autoFailedLatch) robotStatus = "AUTO BLOCKED - RESTART MODE";
     return;
   }
 
-  // Ensure AUTO mode still measures centre distance even if continuous sweep is off
-  if (!radarSweepEnabled) {
-    setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
-    float d = getDistance();
-    bool ok = !echoTimeout && (d > 0.0 && d <= 400.0);
-    centerDistance = ok ? d : -1;
-    centerValid = ok;
-    centerMeasMs = millis();
-  }
+  // AUTO owns the scanner and keeps it aimed forward. Each decision uses a
+  // newly acquired centre reading, never a sweep sample or a stale value.
+  setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
+  float frontDistance = getDistance();
+  bool frontValid = !echoTimeout && frontDistance > 0.0 && frontDistance <= 400.0;
+  centerDistance = frontValid ? frontDistance : -1;
+  centerValid = frontValid;
+  centerMeasMs = millis();
 
-  // CENTRE-ZONE CHECK (85-95 deg, 40 cm critical threshold)
-  ObstacleDecision dec = evaluateObstacles(false);
-  if (!dec.centerBlocked) {
-    moveForward();
-    return;
-  }
-
-  // OBSTACLE OR INVALID CENTRE -> STOP & RESCAN ALL THREE ZONES
-  robotStatus = "SCANNING ROUTE";
-  Serial.println("CENTRE BLOCKED / RESCANNING");
-  stopMotors();
-  if (!serviceRobot(120)) return;
-
-  if (!scanSides()) return;
-
-  dec = evaluateObstacles(false);
-
-  // If both sides blocked or readings invalid -> stop and rescan
-  if (dec.preferredTurn == 0 || (dec.leftBlocked && dec.rightBlocked)) {
-    Serial.println("BOTH SIDES BLOCKED OR INVALID -> STOP & RESCAN");
+  if (!frontValid) {
     stopMotors();
-    robotStatus = "BLOCKED - NO SAFE ROUTE";
-    serviceRobot(250);
+    robotStatus = "FRONT SENSOR UNKNOWN";
     return;
   }
 
-  // Do not immediately repeat a turn whose fresh post-turn verification failed.
-  // Prefer the other measured-safe side; otherwise stop for reassessment.
-  if (dec.preferredTurn == lastFailedTurnDir) {
-    if (lastFailedTurnDir == -1 && !dec.rightBlocked) dec.preferredTurn = 1;
-    else if (lastFailedTurnDir == 1 && !dec.leftBlocked) dec.preferredTurn = -1;
-    else {
-      Serial.println("PREVIOUS TURN FAILED AND NO ALTERNATIVE IS MEASURED SAFE");
+  if (autoUTurnConsumed) {
+    // A single obstacle event can cause only one pivot. Wait stopped until a
+    // valid clear forward reading arrives; then release the one-shot latch.
+    if (frontDistance > SAFE_DISTANCE) {
+      autoUTurnConsumed = false;
+      moveForward();
+    } else {
       stopMotors();
-      return;
+      robotStatus = "PATH BLOCKED - WAITING";
     }
-  }
-
-  int committedTurn = dec.preferredTurn;
-  // Turn toward the selected measured-safe side; keep this direction committed
-  // for the entire timed pivot and verify only after the turn is complete.
-  if (committedTurn == -1 && !dec.leftBlocked) {
-    lastTurnDir = -1;
-    lastTurnTime = millis();
-    turnLeft();
-  } else if (committedTurn == 1 && !dec.rightBlocked) {
-    lastTurnDir = 1;
-    lastTurnTime = millis();
-    turnRight();
-  } else {
-    stopMotors();
     return;
   }
 
-  if (!serviceRobot(AUTO_TURN_MS)) return;
+  if (frontDistance > SAFE_DISTANCE) {
+    moveForward();
+    return;
+  }
+
+  // Fixed left pivot. The servo remains at centre and no sensor sample may
+  // change the committed motor direction during this timed manoeuvre.
+  autoUTurnConsumed = true;
   stopMotors();
-  if (!serviceRobot(AUTO_TURN_SETTLE_MS)) return; // Short settling period
+  robotStatus = "OBSTACLE - U-TURN LEFT";
+  Serial.println("AUTO OBSTACLE: STOP, FIXED LEFT U-TURN");
+  setScannerAngle(CENTER_ANGLE, "AUTO_UTURN");
+  turnLeft();
+  if (!serviceRobot(AUTO_UTURN_MS)) return;
 
-  // A fresh three-reading centre check is required before forward resumption.
-  robotStatus = "CHECKING PATH";
+  stopMotors();
   setScannerAngle(CENTER_ANGLE, "AUTO_VERIFY");
-  if (!serviceRobot(150)) return;
-  float verify[3];
-  int validVerify = 0;
-  unsigned long verifyStamp = 0;
-  for (int i = 0; i < 3; ++i) {
-    float sample = getDistance();
-    verifyStamp = millis();
-    if (!echoTimeout && sample > 0.0 && sample <= 400.0) verify[validVerify++] = sample;
-    if (i < 2 && !serviceRobot(70)) return;
-  }
-  bool cOk = validVerify == 3;
-  float cDist = -1;
-  if (cOk) {
-    // Three values: sort and use the median to reject an isolated echo.
-    for (int i = 0; i < 3; ++i)
-      for (int j = i + 1; j < 3; ++j)
-        if (verify[j] < verify[i]) { float t = verify[i]; verify[i] = verify[j]; verify[j] = t; }
-    cDist = verify[1];
-  }
-  centerDistance = cOk ? cDist : -1;
-  centerValid = cOk;
-  centerMeasMs = verifyStamp;
+  robotStatus = "CHECKING NEW PATH";
+  if (!serviceRobot(AUTO_VERIFY_SETTLE_MS)) return;
 
-  if (cOk && cDist > SAFE_DISTANCE) {
-    failedTurnAttempts = 0;
-    lastFailedTurnDir = 0;
+  // One new front-facing measurement is sufficient for the simple policy;
+  // a timeout or invalid result remains unknown and cannot resume motion.
+  frontDistance = getDistance();
+  frontValid = !echoTimeout && frontDistance > 0.0 && frontDistance <= 400.0;
+  centerDistance = frontValid ? frontDistance : -1;
+  centerValid = frontValid;
+  centerMeasMs = millis();
+
+  if (frontValid && frontDistance > SAFE_DISTANCE) {
+    autoUTurnConsumed = false;
     moveForward();
   } else {
-    lastFailedTurnDir = committedTurn;
-    failedTurnAttempts++;
     stopMotors();
-    robotStatus = "PATH BLOCKED - RESCANNING";
-    if (failedTurnAttempts >= 3) {
-      autoFailedLatch = true;
-      robotStatus = "AUTO BLOCKED - RESTART MODE";
-      Serial.println("AUTO HALTED AFTER THREE FAILED TURN VERIFICATIONS");
-    }
+    robotStatus = frontValid ? "PATH BLOCKED - WAITING" : "VERIFY SENSOR UNKNOWN";
   }
 }
 
@@ -1198,7 +1061,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
 
   body {
     margin: 0 auto;
-    padding: calc(12px + env(safe-area-inset-top)) 14px calc(108px + env(safe-area-inset-bottom));
+    padding: calc(8px + env(safe-area-inset-top)) 12px calc(92px + env(safe-area-inset-bottom));
     max-width: 460px;
     background: var(--bg);
     color: var(--text);
@@ -1226,7 +1089,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
     gap: 10px;
     padding: 8px 0 11px;
     border-bottom: 1px solid var(--border);
-    margin-bottom: 14px;
+    margin-bottom: 10px;
     background: var(--bg);
   }
 
@@ -1274,7 +1137,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
     position: fixed;
     z-index: 30;
     left: 50%;
-    bottom: calc(10px + env(safe-area-inset-bottom));
+    bottom: 10px;
     transform: translateX(-50%);
     width: min(430px, calc(100vw - 24px));
     display: grid;
@@ -1332,7 +1195,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
 
   /* Sensor Overview (grouped 3-column strip) */
@@ -1437,7 +1300,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
 
   /* Movement Controls */
   .drive-panel {
-    padding: 16px 14px 14px;
+    padding: 13px 12px 11px;
     text-align: center;
   }
 
@@ -1445,9 +1308,9 @@ const char dashboard[] PROGMEM = R"rawliteral(
     display: grid;
     grid-template-columns: repeat(3, 74px);
     grid-template-rows: repeat(3, 58px);
-    gap: 10px;
+    gap: 8px;
     justify-content: center;
-    margin: 0 auto 12px;
+    margin: 0 auto 9px;
   }
 
   .key {
@@ -1654,7 +1517,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
   @media (min-width: 768px) {
     body {
       max-width: 820px;
-      padding: 20px 24px 120px;
+      padding: 20px 24px calc(104px + env(safe-area-inset-bottom));
     }
     .tabbar { width: min(460px, calc(100vw - 32px)); }
     .ctrl-grid {
@@ -2018,7 +1881,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
           <label class="row-label" for="rngSafe">Minimum Safe Distance</label>
           <span class="row-val" id="valSafe">40 cm</span>
         </div>
-        <input type="range" id="rngSafe" min="15" max="100" step="5" value="40"
+        <input type="range" id="rngSafe" min="40" max="100" step="5" value="40"
                oninput="document.getElementById('valSafe').innerText=this.value+' cm'"
                onchange="saveSetting('safe', this.value)">
       </div>
@@ -2028,19 +1891,19 @@ const char dashboard[] PROGMEM = R"rawliteral(
     <div class="group">
       <div class="row-col">
         <div class="row-top">
-          <label class="row-label" for="rngSpeed">Drive Speed</label>
-          <span class="row-val" id="valSpeed">160</span>
+          <label class="row-label" for="rngSpeed">Forward Speed</label>
+          <span class="row-val" id="valSpeed">210</span>
         </div>
-        <input type="range" id="rngSpeed" min="100" max="255" step="5" value="160"
+        <input type="range" id="rngSpeed" min="100" max="255" step="5" value="210"
                oninput="document.getElementById('valSpeed').innerText=this.value"
                onchange="saveSetting('speed', this.value)">
       </div>
       <div class="row-col">
         <div class="row-top">
           <label class="row-label" for="rngTurn">Turn Torque</label>
-          <span class="row-val" id="valTurn">255</span>
+          <span class="row-val" id="valTurn">220</span>
         </div>
-        <input type="range" id="rngTurn" min="120" max="255" step="5" value="255"
+        <input type="range" id="rngTurn" min="120" max="255" step="5" value="220"
                oninput="document.getElementById('valTurn').innerText=this.value"
                onchange="saveSetting('turn', this.value)">
       </div>
@@ -2668,6 +2531,7 @@ void setupWebServer() {
 
   server.on("/data", HTTP_GET, []() {
 
+    lastDashboardContact = millis();
     char buf[440];
     snprintf(
       buf,
@@ -2749,7 +2613,7 @@ void setupWebServer() {
 
     if (command == "F") {
 
-      if (manualSafetyStop && evaluateObstacles(true).centerBlocked) {
+      if (manualSafetyStop && evaluateObstacles().centerBlocked) {
 
         stopMotors();
 
@@ -2824,10 +2688,9 @@ void setupWebServer() {
       stopLabTests();
 
       automaticMode = true;
-      autoFailedLatch = false;
-      failedTurnAttempts = 0;
-      lastFailedTurnDir = 0;
-
+      autoUTurnConsumed = false;
+      lastDashboardContact = millis();
+      setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
       stopMotors();
 
     }
@@ -2837,10 +2700,7 @@ void setupWebServer() {
       stopLabTests();
 
       automaticMode = false;
-      autoFailedLatch = false;
-      failedTurnAttempts = 0;
-      lastFailedTurnDir = 0;
-
+      autoUTurnConsumed = false;
       stopMotors();
 
     }
@@ -2871,6 +2731,7 @@ void setupWebServer() {
     stopLabTests();
 
     automaticMode = false;
+    autoUTurnConsumed = false;
 
     stopMotors();
 
@@ -2963,7 +2824,7 @@ void setupWebServer() {
   server.on("/settings", HTTP_GET, []() {
 
     if (server.hasArg("safe")) {
-      SAFE_DISTANCE = constrain(server.arg("safe").toFloat(), 15.0, 100.0);
+      SAFE_DISTANCE = constrain(server.arg("safe").toFloat(), 40.0, 100.0);
     }
     if (server.hasArg("gas")) {
       GAS_THRESHOLD = constrain(server.arg("gas").toInt(), 800, 3800);
@@ -3151,8 +3012,16 @@ void loop() {
 
   // SMOOTH RADAR SWEEP (ALWAYS ACTIVE IN MANUAL & AUTO WHEN ENABLED, PAUSED IN LAB)
 
-  if (!systemWarning && !labActive && radarSweepEnabled) {
+  if (!systemWarning && !labActive && !automaticMode && radarSweepEnabled) {
     updateRadarSweep();
+  }
+
+  // AUTO heartbeat loss stops motion and returns control to MANUAL.
+  if (automaticMode && millis() - lastDashboardContact > AUTO_LINK_TIMEOUT_MS) {
+    automaticMode = false;
+    autoUTurnConsumed = false;
+    stopMotors();
+    robotStatus = "CONNECTION LOST";
   }
 
   // AUTONOMOUS NAVIGATION
@@ -3186,7 +3055,7 @@ void loop() {
       getDistance();
     }
 
-    if (manualSafetyStop && evaluateObstacles(true).centerBlocked && lastDirection == "FORWARD") {
+    if (manualSafetyStop && evaluateObstacles().centerBlocked && lastDirection == "FORWARD") {
 
       stopMotors();
 
