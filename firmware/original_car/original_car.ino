@@ -2235,20 +2235,9 @@ function renderRadar() {
     ctx.fillText(a + '°', cx + Math.cos(rad) * (maxR + 11), cy - Math.sin(rad) * (maxR + 11) + 3);
   });
 
-  // Keep the latest real sample at each angle until that angle is sampled
-  // again. Connect only adjacent measured returns to make walls readable.
+  // Keep measured range points separate; joining distant or noisy sonar
+  // returns creates false shapes between obstacles.
   const samples = Object.keys(radarBlips).map(key => ({ angle: Number(key), dist: radarBlips[key].dist })).sort((a,b) => a.angle-b.angle);
-  for (let i=0; i<samples.length-1; i++) {
-    const a=samples[i], b=samples[i+1];
-    if (b.angle-a.angle > 6) continue;
-    const ar=a.angle*Math.PI/180, br=b.angle*Math.PI/180;
-    const ad=Math.min(a.dist,maxCm)/maxCm*maxR, bd=Math.min(b.dist,maxCm)/maxCm*maxR;
-    ctx.beginPath();
-    ctx.moveTo(cx+Math.cos(ar)*ad,cy-Math.sin(ar)*ad);
-    ctx.lineTo(cx+Math.cos(br)*bd,cy-Math.sin(br)*bd);
-    ctx.strokeStyle=`rgba(${a.dist<=40||b.dist<=40?dangRgb:normRgb},0.72)`;
-    ctx.lineWidth=5; ctx.lineCap='round'; ctx.stroke();
-  }
   for (const sample of samples) {
     const b=sample;
     const rad = (sample.angle * Math.PI) / 180;
@@ -2258,7 +2247,7 @@ function renderRadar() {
     const rgb = b.dist <= safeDistLimit ? dangRgb : normRgb;
 
     ctx.beginPath();
-    ctx.arc(ox, oy, 3.5, 0, Math.PI * 2);
+    ctx.arc(ox, oy, 5, 0, Math.PI * 2);
     ctx.fillStyle = `rgba(${rgb}, 0.95)`;
     ctx.fill();
   }
