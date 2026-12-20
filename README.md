@@ -4,7 +4,7 @@ Firmware release **22.5.4** for an ESP32 rover with an embedded web dashboard, m
 
 ## Overview
 
-AAROH provides local Wi-Fi control and sensor telemetry for a mobile environmental-monitoring platform. The firmware hosts its dashboard on the ESP32 and supports manual motor control, timed autonomous obstacle avoidance, MQ-2 analog readings, a digital flame alert, and AAROH Lab diagnostics.
+AAROH provides local Wi-Fi control and sensor telemetry for a mobile environmental-monitoring platform. The firmware hosts its dashboard on the ESP32 and supports manual motor control, sensor-scanned autonomous obstacle avoidance, MQ-2 analog readings, a digital flame alert, and AAROH Lab diagnostics.
 
 The main firmware is `firmware/original_car/original_car.ino`. The dashboard HTML, CSS, and JavaScript are embedded in that sketch. This repository contains no separate dashboard assets or hardware photographs.
 
@@ -37,13 +37,15 @@ Pin assignments below are taken from the firmware. The actual assembled wiring a
 | Warning LED | GPIO 4 | Active HIGH |
 | Buzzer | GPIO 23 | Active HIGH |
 
-The firmware assumes the two motor sides are controlled by one L298N dual-channel driver. AUTO holds the servo at 90° for direct forward sensing; the radar sweep setting applies in MANUAL. The project owner reports a separate 18650 battery for the ESP32 and an existing motor battery arrangement. Use an appropriate regulated supply for the ESP32, share GND between ESP32 and L298N, and provide suitable regulated power to the servo and sensors. Do not connect raw cell voltage to an ESP32 input that is not rated for it. Exact regulator and battery wiring were not supplied for independent verification. GPIO 34 and 35 are input-only on the common ESP32 module.
+The firmware assumes the two motor sides are controlled by one L298N dual-channel driver. AUTO holds the servo at 90° for direct forward sensing; the radar sweep setting applies in MANUAL. The specified power layout is motor battery to L298N; buck converter output powers the ESP32 and servo; grounds are common. The converter output voltage and physical wiring must match the installed hardware and were not independently measured. GPIO 34 and 35 are input-only on the common ESP32 module.
 
 ## Autonomous obstacle handling
 
-AUTO uses a fixed left pivot. While driving, it holds the ultrasonic sensor forward at 90° and takes a fresh centre reading every 100 ms. At or below the 40 cm safety threshold it stops, pivots left at 220 PWM for an initial 950 ms, stops, and takes a new forward reading. If that reading is valid and above 40 cm, it resumes at 210 PWM. If the path is blocked or the reading is invalid, it stays stopped until a valid clear reading is obtained. The one-shot latch prevents the same event from rapidly retriggering another pivot. AUTO does not use the servo angle as rover-turn feedback.
+AUTO holds the sensor forward for fresh checks. At or inside the configurable safe distance (default 40 cm), it stops, reverses for 300 ms, then scans right and left at the configured servo extent. Each side uses three pings and requires at least two valid results; timeout is unknown and never counts as clear. It selects the clearer side above the 20 cm side-clear threshold, commits one 380 ms turn, then takes a fresh forward measurement. A blocked or unknown verification stops and reassesses after a pause without repeating the failed direction. These timed motor durations are initial open-loop values and require supervised physical calibration.
 
-The 950 ms pivot is an initial timed estimate, not a measured 180° turn. There are no wheel encoders or IMU, so physical rotation depends on battery state, floor, load, and motor mismatch. Calibrate the duration on the assembled rover before unsupervised use. Ultrasonic sensing can miss angled, soft, narrow, or low-profile objects; supervise testing and keep the E-stop accessible.
+The navigation uses the established chassis convention that 175° is the left side. Verify this visually in AAROH Lab before relying on AUTO steering. Scan width presets are 90°, 120°, 150°, and 170° (default 170°). Radar display range presets are 50–300 cm (default 200 cm) and do not alter the safety threshold. Radar-range readings beyond the display scale are shown as out of scale, not as a shorter distance.
+
+No startup servo or buzzer intro runs. The servo remains available for radar sweep and autonomous scanning; buzzer behavior remains available for warnings and Lab diagnostics. No wheel encoders or IMU provide turn-angle feedback. Ultrasonic sensing can miss angled, soft, narrow, or low-profile objects; supervise testing and keep E-stop accessible.
 
 ## Software and dependencies
 
@@ -76,11 +78,11 @@ The local AP credentials are configured in ignored `firmware/original_car/secret
 ## Operating modes and controls
 
 - **Manual:** use dashboard directional controls. Releasing controls sends stop; the firmware also stops after 900 ms without a renewed drive command. When enabled, the manual centre interlock refuses forward movement if a fresh centre reading is within the configured distance; an invalid reading is not treated as a positive obstacle detection in MANUAL. AUTO fails closed on invalid readings.
-- **AUTO:** the firmware owns the motors and holds the scanner forward. A fresh centre reading at or below 40 cm triggers one fixed left pivot at 220 PWM for 950 ms. It stops and checks the forward path with a fresh reading before resuming at 210 PWM. Invalid readings stop motion and never count as clear. If a post-turn path is still blocked, it stays stopped and waits for a valid clear reading instead of repeating the turn.
+- **AUTO:** the firmware owns the motors and holds the scanner forward. A fresh centre reading at or below the configured threshold triggers stop, a 300 ms reverse, right/left multi-sample scan, a 380 ms turn at the configured torque, and fresh forward verification. The default safety threshold is 40 cm; scan width and radar display range are independently configurable. Invalid readings stop motion and never count as clear; a failed direction is excluded from the next reassessment.
 - **E-stop:** stops motors and returns control to MANUAL mode.
 - **AAROH Lab:** provides servo, LED, buzzer, and ping diagnostics. It cannot take scanner ownership during AUTO.
 
-The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes settings for centre safety distance, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward, 160 PWM reverse, and 220 PWM turning; the UI forward-speed and turn-speed controls can change those respective values at runtime. Safe-distance settings have a minimum of 40 cm.
+The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes safety distance, autonomous scan width, radar display range, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward, 160 PWM reverse, and 220 PWM turning; the UI forward-speed and turn-speed controls can change those respective values at runtime. Safe-distance settings have a minimum of 40 cm.
 
 ## Sensor interpretation and safety
 
@@ -94,18 +96,16 @@ The source uses a 20 kHz motor PWM carrier and 8-bit PWM resolution. Forward and
 - **Dashboard unavailable:** join the rover AP and open `http://192.168.4.1/`; check the IP printed over serial.
 - **Motors do not move:** check L298N enable wiring/jumpers, common ground, motor supply, and E-stop/warning state.
 - **Echo readings invalid:** verify trigger/echo wiring, echo level shifting, sensor power, and servo connection. AUTO stops on invalid readings and will not treat them as clear.
-- **Rover turns the unexpected way:** check motor-side wiring; AUTO uses a fixed left motor pivot and keeps the scanner at centre.
+- **Rover turns the unexpected way:** check motor-side wiring; AUTO uses the calibrated servo orientation to compare left and right scan readings; verify physical direction before using AUTO.
 - **Gas alert unexpected:** allow warm-up and calibrate threshold for the actual sensor and environment; raw counts are not concentration units.
 
 ## Validation status and limitations
 
-The final firmware compiled for `esp32:esp32:esp32` with ESP32 core 2.0.17 and was flashed to an ESP32-D0WD-V3 on `/dev/cu.usbserial-0001`; esptool verified the written image. JavaScript syntax and responsive layout were checked at 360, 390, 430, 768, and 1280 px; those layouts had no horizontal overflow and the REV/STOP controls stayed above the bottom navigation.
-
-These checks do not measure physical rover behavior. The fixed 950 ms pivot remains open-loop and its actual angle has not been measured on the chassis. Before demonstration, verify turn duration, stop distance, E-stop interruption, sensor timeout behavior, and post-turn resumption at low speed in a controlled area. Wi-Fi dashboard polling is used as the AUTO connection heartbeat; losing it stops the rover and returns control to MANUAL.
+This revision compiled for `esp32:esp32:esp32` with ESP32 core 2.0.17 and was uploaded to an ESP32-D0WD-V3 on `/dev/cu.usbserial-0001`; esptool verified the written image hashes. Embedded dashboard JavaScript passed `node --check`. Physical side orientation, turn duration, sensor timeout behavior, and post-turn resumption must still be checked on the chassis at low speed in a controlled area. Wi-Fi dashboard polling is the AUTO connection heartbeat; losing it stops the rover and returns control to MANUAL.
 
 ## Development and contributions
 
-Keep hardware mappings and behavior claims tied to verified source or measurements. Before contributing navigation changes, test clear-path cruise, obstacle stopping, invalid echoes, the fixed pivot, E-stop interruption, connection loss, and fresh post-turn verification. Do not submit credentials or private logs.
+Keep hardware mappings and behavior claims tied to verified source or measurements. Before contributing navigation changes, test clear-path cruise, obstacle stopping, invalid echoes, the selected turn, E-stop interruption, connection loss, and fresh post-turn verification. Do not submit credentials or private logs.
 
 ## License
 
