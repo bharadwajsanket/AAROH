@@ -117,9 +117,10 @@ float SAFE_DISTANCE = 40;
 const float SIDE_SAFE_DISTANCE = 20.0;
 const unsigned long MEAS_STALE_MS = 2500;
 const unsigned long AUTO_REVERSE_MS = 300;
-const unsigned long AUTO_TURN_MS = 380;
+const float AUTO_TURN_MS_PER_DEG = 5.28f; // Approx. from the old 950 ms / 180 degree estimate.
 const unsigned long AUTO_VERIFY_SETTLE_MS = 150;
 const unsigned long AUTO_LINK_TIMEOUT_MS = 1500;
+const int MANUAL_TURN_SPEED = 200;
 const char* const AAROH_VERSION = "22.5.4";
 
 bool radarSweepEnabled = true;
@@ -168,6 +169,7 @@ bool autoUTurnConsumed = false;
 int scanRange = 170;
 int radarRange = 200;
 int failedTurnDirection = 0;
+int lastAutoTurnAngle = 0;
 unsigned long lastFailedTurnMs = 0;
 unsigned long lastDashboardContact = 0;
 float currentDistance = 400.0;
@@ -966,9 +968,11 @@ void autonomousNavigation() {
   else if(rs) direction=1; else if(ls) direction=-1;
   if(failedTurnDirection && direction==failedTurnDirection) direction=0;
   if(!direction){stopMotors();robotStatus="NO VERIFIED CLEAR SIDE";failedTurnDirection=0;lastFailedTurnMs=millis();return;}
-  robotStatus = direction>0 ? "TURNING RIGHT" : "TURNING LEFT";
+  lastAutoTurnAngle = random(90, 181);
+  unsigned long turnDuration = (unsigned long)(lastAutoTurnAngle * AUTO_TURN_MS_PER_DEG);
   if(direction>0) turnRight(); else turnLeft();
-  if(!serviceRobot(AUTO_TURN_MS)) return;
+  robotStatus = String(direction>0 ? "TURNING RIGHT " : "TURNING LEFT ") + String(lastAutoTurnAngle) + " DEG";
+  if(!serviceRobot(turnDuration)) return;
   stopMotors(); setScannerAngle(CENTER_ANGLE,"AUTO_VERIFY");
   if(!serviceRobot(AUTO_VERIFY_SETTLE_MS)) return;
   float verify=getDistance(); bool valid=!echoTimeout && verify>0 && verify<=400;
@@ -2456,18 +2460,22 @@ async function refresh() {
   }
 }
 
-async function send(c) {
+function send(c) {
   if (c !== 'S') estopActive = false;
-  try {
-    const res = await fetch('/cmd?v=' + c);
-    if (!res.ok) {
+  const request = async () => {
+    try {
+      const res = await fetch('/cmd?v=' + c, { cache: 'no-store' });
+      if (!res.ok) {
+        const st = document.getElementById('robotState');
+        st.innerText = await res.text(); st.className = 'state-bar warn';
+      }
+    } catch (e) {
       const st = document.getElementById('robotState');
-      st.innerText = await res.text(); st.className = 'state-bar warn';
+      st.innerText = 'CONTROL CONNECTION LOST'; st.className = 'state-bar warn';
     }
-  } catch (e) {
-    const st = document.getElementById('robotState');
-    st.innerText = 'CONTROL CONNECTION LOST'; st.className = 'state-bar warn';
-  }
+  };
+  motorCommandChain = motorCommandChain.then(request, request);
+  return motorCommandChain;
 }
 
 async function setMode(m) {
@@ -2501,6 +2509,7 @@ async function saveSetting(k, v) {
 
 let activeCmd = null;
 let holdTimer = null;
+let motorCommandChain = Promise.resolve();
 
 function clearHold() {
   if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
@@ -2567,7 +2576,7 @@ void setupWebServer() {
     snprintf(
       buf,
       sizeof(buf),
-      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d,\"leftPwm\":%d,\"rightPwm\":%d}",
+      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d,\"leftPwm\":%d,\"rightPwm\":%d,\"autoTurnDeg\":%d}",
       gasValue,
       GAS_THRESHOLD,
       flameWarning ? "DETECTED" : "NORMAL",
@@ -2596,7 +2605,8 @@ void setupWebServer() {
       scanRange,
       radarRange,
       currentLeft,
-      currentRight
+      currentRight,
+      lastAutoTurnAngle
     );
 
     server.send(200, "application/json", buf);
@@ -2676,14 +2686,18 @@ void setupWebServer() {
     else if (command == "L") {
 
       lastManualCmdTime = millis();
-      turnLeft();
+      lastDirection = "LEFT";
+      robotStatus = "TURNING LEFT";
+      setDrive(-MANUAL_TURN_SPEED, MANUAL_TURN_SPEED, true);
 
     }
 
     else if (command == "R") {
 
       lastManualCmdTime = millis();
-      turnRight();
+      lastDirection = "RIGHT";
+      robotStatus = "TURNING RIGHT";
+      setDrive(MANUAL_TURN_SPEED, -MANUAL_TURN_SPEED, true);
 
     }
 
@@ -2902,6 +2916,7 @@ void setupWebServer() {
 void setup() {
 
   Serial.begin(115200);
+  randomSeed((uint32_t)esp_random());
 
   startupTime = millis();
 

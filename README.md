@@ -41,7 +41,7 @@ The firmware assumes the two motor sides are controlled by one L298N dual-channe
 
 ## Autonomous obstacle handling
 
-AUTO holds the sensor forward for fresh checks. At or inside the configurable safe distance (default 40 cm), it stops, reverses for 300 ms, then scans right and left at the configured servo extent. Each side uses three pings and requires at least two valid results; timeout is unknown and never counts as clear. It selects the clearer side above the 20 cm side-clear threshold, commits one 380 ms turn, then takes a fresh forward measurement. A blocked or unknown verification stops and reassesses after a pause without repeating the failed direction. These timed motor durations are initial open-loop values and require supervised physical calibration.
+AUTO holds the sensor forward for fresh checks. At or inside the configurable safe distance (default 40 cm), it stops, reverses for 300 ms, then scans right and left at the configured servo extent. Each side uses three pings and requires at least two valid results; timeout is unknown and never counts as clear. It selects the clearer side above the 20 cm side-clear threshold, chooses a random 90°–180° turn estimate toward the clearer side, then takes a fresh forward measurement. Turn angle is open-loop timing without wheel-angle feedback and must be checked on the rover. A blocked or unknown verification stops and reassesses after a pause without repeating the failed direction. These timed motor durations are initial open-loop values and require supervised physical calibration.
 
 The navigation uses the established chassis convention that 175° is the left side. Verify this visually in AAROH Lab before relying on AUTO steering. Scan width presets are 90°, 120°, 150°, and 170° (default 170°). Radar display range presets are 50–300 cm (default 200 cm) and do not alter the safety threshold. Radar-range readings beyond the display scale are shown as out of scale, not as a shorter distance.
 
@@ -82,7 +82,7 @@ The local AP credentials are configured in ignored `firmware/original_car/secret
 - **E-stop:** stops motors and returns control to MANUAL mode.
 - **AAROH Lab:** provides servo, LED, buzzer, and ping diagnostics. It cannot take scanner ownership during AUTO.
 
-The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes safety distance, autonomous scan width, radar display range, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward and reverse, and 220 PWM turning; the UI forward-speed and turn-speed controls can change those respective values at runtime. Safe-distance settings have a minimum of 40 cm.
+The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes safety distance, autonomous scan width, radar display range, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward and reverse, and 220 PWM autonomous turning (manual pivots use 200 PWM); the UI forward-speed and turn-speed controls can change the forward and autonomous turn values at runtime. Safe-distance settings have a minimum of 40 cm.
 
 ## Sensor interpretation and safety
 
