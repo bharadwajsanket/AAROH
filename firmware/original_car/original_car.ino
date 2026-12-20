@@ -1909,7 +1909,7 @@ const char dashboard[] PROGMEM = R"rawliteral(
     <div class="group">
       <div class="row-col">
         <div class="row-top">
-          <label class="row-label" for="rngSpeed">Forward Speed</label>
+          <label class="row-label" for="rngSpeed">Drive Speed (Forward &amp; Reverse)</label>
           <span class="row-val" id="valSpeed">210</span>
         </div>
         <input type="range" id="rngSpeed" min="100" max="255" step="5" value="210"
@@ -2883,6 +2883,7 @@ void setupWebServer() {
     }
     if (server.hasArg("speed")) {
       MAX_SPEED = constrain(server.arg("speed").toInt(), 100, 255);
+      REVERSE_SPEED = MAX_SPEED;
     }
     if (server.hasArg("turn")) {
       TURN_SPEED = constrain(server.arg("turn").toInt(), 120, 255);
