@@ -82,7 +82,7 @@ The local AP credentials are configured in ignored `firmware/original_car/secret
 - **E-stop:** stops motors and returns control to MANUAL mode.
 - **AAROH Lab:** provides servo, LED, buzzer, and ping diagnostics. It cannot take scanner ownership during AUTO.
 
-The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes safety distance, autonomous scan width, radar display range, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward, 160 PWM reverse, and 220 PWM turning; the UI forward-speed and turn-speed controls can change those respective values at runtime. Safe-distance settings have a minimum of 40 cm.
+The dashboard uses the device system font and responsive cards, with Control/Lab/Settings navigation fixed at the bottom on mobile. Ultrasonic timeout is shown as unknown rather than a clear distance. The dashboard exposes safety distance, autonomous scan width, radar display range, gas threshold, drive speed, turn speed, radar sweep, manual brake, and buzzer. Firmware defaults are 210 PWM forward and reverse, and 220 PWM turning; the UI forward-speed and turn-speed controls can change those respective values at runtime. Safe-distance settings have a minimum of 40 cm.
 
 ## Sensor interpretation and safety
 

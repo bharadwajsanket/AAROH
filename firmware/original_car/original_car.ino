@@ -90,7 +90,7 @@ WebServer server(80);
 // Balanced speed: enough torque to move rover weight without brownout
 // Defaults: forward 210 PWM, reverse 160 PWM, turn 220 PWM (8-bit max 255).
 int MAX_SPEED = 210;
-int REVERSE_SPEED = 160; // Preserve the existing reverse-speed default.
+int REVERSE_SPEED = 210; // Match forward torque so all geared motors can break away in reverse.
 int TURN_SPEED = 220;
 
 // Responsive ramping
