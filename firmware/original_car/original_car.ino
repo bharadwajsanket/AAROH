@@ -119,7 +119,9 @@ const unsigned long MEAS_STALE_MS = 2500;
 const unsigned long AUTO_REVERSE_MS = 300;
 const float AUTO_TURN_MS_PER_DEG = 5.28f; // Approx. from the old 950 ms / 180 degree estimate.
 const unsigned long AUTO_VERIFY_SETTLE_MS = 150;
-const unsigned long AUTO_LINK_TIMEOUT_MS = 1500;
+// Give the phone dashboard time to recover during servo scans and busy Wi-Fi
+// bursts. A real disconnected client still stops the rover promptly.
+const unsigned long AUTO_LINK_TIMEOUT_MS = 5000;
 const int MANUAL_TURN_SPEED = 200;
 const char* const AAROH_VERSION = "22.5.4";
 
@@ -946,9 +948,9 @@ void autonomousNavigation() {
     while(currentServoAngle!=angle) {
       int next=currentServoAngle+(angle>currentServoAngle?1:-1);
       setScannerAngle(next,"AUTO_SCAN");
-      if(!serviceRobot(16)) return -1;
+      if(!serviceRobot(10)) return -1;
     }
-    if (!serviceRobot(220)) return -1;
+    if (!serviceRobot(180)) return -1;
     float vals[3]; int n=0;
     for (int i=0;i<3;i++) {
       float d=getDistance();
@@ -961,7 +963,13 @@ void autonomousNavigation() {
   };
   float right=scanSide(rightAngle); if (!automaticMode) return;
   float left=scanSide(leftAngle); if (!automaticMode) return;
-  setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
+  // Return smoothly to centre after both side checks so the servo does not
+  // snap across the full scan range.
+  while (currentServoAngle != CENTER_ANGLE) {
+    int next = currentServoAngle + (CENTER_ANGLE > currentServoAngle ? 1 : -1);
+    setScannerAngle(next, "AUTO_CENTER");
+    if (!serviceRobot(10)) return;
+  }
   bool rs=right>SIDE_SAFE_DISTANCE, ls=left>SIDE_SAFE_DISTANCE;
   int direction=0;
   if (rs && ls) direction=(right>=left)?1:-1;
@@ -2170,6 +2178,8 @@ const canvas = document.getElementById('radar');
 const ctx = canvas.getContext('2d');
 let radarAngle = 90;
 let prevSweepAngle = 90;
+let radarMode = 'MANUAL';
+let radarScanRange = 170;
 const radarBlips = {};
 let lastRadarSampleKey = '';
 
@@ -2241,7 +2251,7 @@ function renderRadar() {
   for (const sample of samples) {
     const b=sample;
     const age=performance.now()-b.seenAt;
-    const fadeStartMs=5000, expireMs=14000;
+    const fadeStartMs=400, expireMs=1400;
     if(age>=expireMs){ delete radarBlips[sample.angle]; continue; }
     if(b.dist>maxCm) continue;
     const opacity=1-Math.max(0,(age-fadeStartMs)/(expireMs-fadeStartMs));
@@ -2257,8 +2267,16 @@ function renderRadar() {
     ctx.fill();
   }
 
-  // Commanded beam (no fake interpolation; SG90 is open-loop)
-  const beamRad = (Math.max(5, Math.min(175, radarAngle)) * Math.PI) / 180;
+  // AUTO keeps the physical sensor pointed forward for safe driving. Animate
+  // only the display beam in that mode; obstacle dots remain real readings.
+  let displayAngle = radarAngle;
+  if (radarMode === 'AUTO') {
+    const half = Math.max(10, Math.min(85, radarScanRange / 2));
+    const cycle = (performance.now() % 4200) / 4200;
+    const triangle = cycle < 0.5 ? cycle * 2 : (1 - cycle) * 2;
+    displayAngle = 90 - half + triangle * half * 2;
+  }
+  const beamRad = (Math.max(5, Math.min(175, displayAngle)) * Math.PI) / 180;
   const bx = cx + Math.cos(beamRad) * maxR;
   const by = cy - Math.sin(beamRad) * maxR;
 
@@ -2314,7 +2332,8 @@ async function refresh() {
 
     if (d.safeDist) safeDistLimit = d.safeDist;
     if (d.radarRange) { radarRangeCm=d.radarRange; document.getElementById('selRadar').value=d.radarRange; }
-    if (d.scanRange) document.getElementById('selScan').value=d.scanRange;
+    if (d.scanRange) { radarScanRange=d.scanRange; document.getElementById('selScan').value=d.scanRange; }
+    radarMode = d.mode === 'AUTO' ? 'AUTO' : 'MANUAL';
 
     document.getElementById('gas').innerText = d.gas;
     const gSub = document.getElementById('gasSub');
@@ -2349,7 +2368,9 @@ async function refresh() {
     const mAng = d.measAngle !== undefined ? d.measAngle : ang;
     const echoOk = (d.echoValid === 1);
     const rText = echoOk ? dv.toFixed(0) + ' cm' : 'No Echo';
-    document.getElementById('radarRead').innerText = ang + '° · ' + (echoOk && dv > radarRangeCm ? rText + ' · Off scale' : rText);
+    document.getElementById('radarRead').innerText = radarMode === 'AUTO'
+      ? 'AUTO · FRONT SENSOR · ' + rText
+      : ang + '° · ' + (echoOk && dv > radarRangeCm ? rText + ' · Off scale' : rText);
     updateRadarBlip(ang, mAng, dv, echoOk);
 
     document.getElementById('btnManual').className = 'mode-btn' + (d.mode === 'MANUAL' ? ' active' : '');
