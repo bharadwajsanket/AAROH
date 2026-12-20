@@ -116,8 +116,7 @@ const int GAS_CLEAR_LEVEL = 1650;
 float SAFE_DISTANCE = 40;
 const float SIDE_SAFE_DISTANCE = 20.0;
 const unsigned long MEAS_STALE_MS = 2500;
-const unsigned long AUTO_REVERSE_MS = 300;
-const unsigned long AUTO_TURN_MS = 380;
+const unsigned long AUTO_UTURN_MS = 950; // Initial timed 180-degree pivot estimate; calibrate on the rover.
 const unsigned long AUTO_VERIFY_SETTLE_MS = 150;
 const unsigned long AUTO_LINK_TIMEOUT_MS = 1500;
 const char* const AAROH_VERSION = "22.5.4";
@@ -162,13 +161,6 @@ bool leftValid = false;
 bool centerValid = false;
 bool rightValid = false;
 bool autoUTurnConsumed = false;
-// 0=not calibrated, 1=175 degrees faces left, 2=175 degrees faces right.
-// Established chassis convention: 175 degrees is the left side.
-
-int scanRange = 170;
-int radarRange = 200;
-int failedTurnDirection = 0;
-unsigned long lastFailedTurnMs = 0;
 unsigned long lastDashboardContact = 0;
 float currentDistance = 400.0;
 int currentServoAngle = CENTER_ANGLE;
@@ -198,28 +190,6 @@ int gasLowCount = 0;
 int flameHighCount = 0;
 
 bool buzzerState = false;
-bool introActive = false;
-unsigned long introStarted = 0;
-int introPhase = -1;
-int introTargetAngle = CENTER_ANGLE;
-unsigned long introServoStepAt = 0;
-
-void updateStartupIntro() {
-  if (!introActive) return;
-  if (systemWarning || millis()-introStarted >= 3000) {
-    introActive=false; noTone(BUZZER_PIN); digitalWrite(LED_PIN, LOW); setScannerAngle(CENTER_ANGLE,"INTRO_DONE"); return;
-  }
-  static const int angles[]={125,55,125,55,90};
-  static const int notes[]={523,587,659,784,1047};
-  int phase=(millis()-introStarted)/600;
-  if(phase!=introPhase){ introPhase=phase; if(phase<5){introTargetAngle=angles[phase];tone(BUZZER_PIN,notes[phase],430);digitalWrite(LED_PIN,HIGH);} }
-  if ((millis()-introStarted)%600 >= 440) digitalWrite(LED_PIN,LOW);
-  if (millis()-introServoStepAt>=16) {
-    introServoStepAt=millis();
-    if(currentServoAngle<introTargetAngle) setScannerAngle(min(currentServoAngle+1,introTargetAngle),"INTRO");
-    else if(currentServoAngle>introTargetAngle) setScannerAngle(max(currentServoAngle-1,introTargetAngle),"INTRO");
-  }
-}
 
 // Lab / Diagnostics State (RAM-only, zero flash storage)
 bool labActive = false;
@@ -761,15 +731,15 @@ void updateLabDiagnostics() {
     if (labServoMode == 4) {
       int minA = min(LEFT_ANGLE, RIGHT_ANGLE);
       int maxA = max(LEFT_ANGLE, RIGHT_ANGLE);
-      int nextA = currentServoAngle + labServoSweepDir;
+      int nextA = currentServoAngle + (labServoSweepDir * 2);
       if (nextA >= maxA) { nextA = maxA; labServoSweepDir = -1; }
       else if (nextA <= minA) { nextA = minA; labServoSweepDir = 1; }
       setScannerAngle(nextA, "LAB_SWEEP");
     } else {
       if (currentServoAngle < labServoTarget) {
-        setScannerAngle(min(currentServoAngle + 1, labServoTarget));
+        setScannerAngle(min(currentServoAngle + 2, labServoTarget));
       } else if (currentServoAngle > labServoTarget) {
-        setScannerAngle(max(currentServoAngle - 1, labServoTarget));
+        setScannerAngle(max(currentServoAngle - 2, labServoTarget));
       } else {
         labServoMode = 0;
       }
@@ -874,10 +844,9 @@ void updateRadarSweep() {
   }
   lastSweepTime = millis();
 
-  int nextAngle = currentServoAngle + sweepDir;
-  int halfRange = scanRange / 2;
-  int minA = CENTER_ANGLE - halfRange;
-  int maxA = CENTER_ANGLE + halfRange;
+  int nextAngle = currentServoAngle + (sweepDir * 3);
+  int minA = min(LEFT_ANGLE, RIGHT_ANGLE);
+  int maxA = max(LEFT_ANGLE, RIGHT_ANGLE);
   if (nextAngle >= maxA) {
     nextAngle = maxA;
     sweepDir = -1;
@@ -946,58 +915,54 @@ void autonomousNavigation() {
     return;
   }
 
+  if (autoUTurnConsumed) {
+    // A single obstacle event can cause only one pivot. Wait stopped until a
+    // valid clear forward reading arrives; then release the one-shot latch.
+    if (frontDistance > SAFE_DISTANCE) {
+      autoUTurnConsumed = false;
+      moveForward();
+    } else {
+      stopMotors();
+      robotStatus = "PATH BLOCKED - WAITING";
+    }
+    return;
+  }
+
   if (frontDistance > SAFE_DISTANCE) {
-    failedTurnDirection = 0;
     moveForward();
     return;
   }
-  if (failedTurnDirection != 0 && millis() - lastFailedTurnMs < 1500) {
-    stopMotors(); robotStatus = "REASSESSING PATH"; return;
+
+  // Fixed left pivot. The servo remains at centre and no sensor sample may
+  // change the committed motor direction during this timed manoeuvre.
+  autoUTurnConsumed = true;
+  stopMotors();
+  robotStatus = "OBSTACLE - U-TURN LEFT";
+  Serial.println("AUTO OBSTACLE: STOP, FIXED LEFT U-TURN");
+  setScannerAngle(CENTER_ANGLE, "AUTO_UTURN");
+  turnLeft();
+  if (!serviceRobot(AUTO_UTURN_MS)) return;
+
+  stopMotors();
+  setScannerAngle(CENTER_ANGLE, "AUTO_VERIFY");
+  robotStatus = "CHECKING NEW PATH";
+  if (!serviceRobot(AUTO_VERIFY_SETTLE_MS)) return;
+
+  // One new front-facing measurement is sufficient for the simple policy;
+  // a timeout or invalid result remains unknown and cannot resume motion.
+  frontDistance = getDistance();
+  frontValid = !echoTimeout && frontDistance > 0.0 && frontDistance <= 400.0;
+  centerDistance = frontValid ? frontDistance : -1;
+  centerValid = frontValid;
+  centerMeasMs = millis();
+
+  if (frontValid && frontDistance > SAFE_DISTANCE) {
+    autoUTurnConsumed = false;
+    moveForward();
+  } else {
+    stopMotors();
+    robotStatus = frontValid ? "PATH BLOCKED - WAITING" : "VERIFY SENSOR UNKNOWN";
   }
-  stopMotors();
-  robotStatus = "SCANNING PATH";
-  moveBackward();
-  if (!serviceRobot(AUTO_REVERSE_MS)) return;
-  stopMotors();
-  int half = scanRange / 2;
-  int low = CENTER_ANGLE - half, high = CENTER_ANGLE + half;
-  int rightAngle = low;
-  int leftAngle = high;
-  auto scanSide = [&](int angle) -> float {
-    while(currentServoAngle!=angle) {
-      int next=currentServoAngle+(angle>currentServoAngle?1:-1);
-      setScannerAngle(next,"AUTO_SCAN");
-      if(!serviceRobot(16)) return -1;
-    }
-    if (!serviceRobot(220)) return -1;
-    float vals[3]; int n=0;
-    for (int i=0;i<3;i++) {
-      float d=getDistance();
-      if (!echoTimeout && d>0 && d<=400) vals[n++]=d;
-      if (i<2 && !serviceRobot(45)) return -1;
-    }
-    if (n<2) return -1;
-    if (n==3) { if(vals[0]>vals[1]){float t=vals[0];vals[0]=vals[1];vals[1]=t;} if(vals[1]>vals[2]){float t=vals[1];vals[1]=vals[2];vals[2]=t;} if(vals[0]>vals[1]){float t=vals[0];vals[0]=vals[1];vals[1]=t;} return vals[1]; }
-    return (vals[0]+vals[1])/2;
-  };
-  float right=scanSide(rightAngle); if (!automaticMode) return;
-  float left=scanSide(leftAngle); if (!automaticMode) return;
-  setScannerAngle(CENTER_ANGLE, "AUTO_CENTER");
-  bool rs=right>SIDE_SAFE_DISTANCE, ls=left>SIDE_SAFE_DISTANCE;
-  int direction=0;
-  if (rs && ls) direction=(right>=left)?1:-1;
-  else if(rs) direction=1; else if(ls) direction=-1;
-  if(failedTurnDirection && direction==failedTurnDirection) direction=0;
-  if(!direction){stopMotors();robotStatus="NO VERIFIED CLEAR SIDE";failedTurnDirection=0;lastFailedTurnMs=millis();return;}
-  robotStatus = direction>0 ? "TURNING RIGHT" : "TURNING LEFT";
-  if(direction>0) turnRight(); else turnLeft();
-  if(!serviceRobot(AUTO_TURN_MS)) return;
-  stopMotors(); setScannerAngle(CENTER_ANGLE,"AUTO_VERIFY");
-  if(!serviceRobot(AUTO_VERIFY_SETTLE_MS)) return;
-  float verify=getDistance(); bool valid=!echoTimeout && verify>0 && verify<=400;
-  centerDistance=valid?verify:-1; centerValid=valid; centerMeasMs=millis();
-  if(valid && verify>SAFE_DISTANCE){ failedTurnDirection=0; moveForward(); }
-  else { failedTurnDirection=direction; lastFailedTurnMs=millis(); stopMotors(); robotStatus=valid?"TURN FAILED - REASSESSING":"VERIFY SENSOR UNKNOWN"; }
 }
 
 // =======================================================
@@ -1897,8 +1862,6 @@ const char dashboard[] PROGMEM = R"rawliteral(
 
     <div class="sec-title">Safety &amp; Radar</div>
     <div class="group">
-      <div class="row"><label class="row-label" for="selScan">Autonomous scan width</label><select id="selScan" onchange="saveSetting('scan', this.value)"><option>90</option><option>120</option><option>150</option><option value="170" selected>170</option></select></div>
-      <div class="row"><label class="row-label" for="selRadar">Radar display range</label><select id="selRadar" onchange="saveSetting('radar', this.value)"><option>50</option><option>100</option><option>150</option><option value="200" selected>200</option><option>250</option><option>300</option></select></div>
       <div class="row">
         <label class="row-label" for="swSweep">Radar Servo Sweep</label>
         <label class="switch">
@@ -2113,7 +2076,7 @@ function exportLog(fmt) {
     project: 'AAROH Rover Diagnostics',
     exportedAt: now,
     sessionStart: sessionStart,
-    systemStatus: lastTelemetry ? { mode: lastTelemetry.mode, robot: lastTelemetry.robot, warning: lastTelemetry.warning, lab: lastTelemetry.lab === 1 ? 'ACTIVE — MOTORS LOCKED' : 'INACTIVE', leftPwm: lastTelemetry.leftPwm, rightPwm: lastTelemetry.rightPwm } : 'DISCONNECTED',
+    systemStatus: lastTelemetry ? { mode: lastTelemetry.mode, robot: lastTelemetry.robot, warning: lastTelemetry.warning } : 'DISCONNECTED',
     diagnosticResults: diagResults,
     sensorStatus: lastTelemetry ? {
       gasFiltered: lastTelemetry.gas,
@@ -2138,7 +2101,7 @@ function exportLog(fmt) {
       'AAROH ROVER — SESSION DIAGNOSTIC REPORT',
       'Exported: ' + now,
       'Session Start: ' + sessionStart,
-      'System Status: ' + (lastTelemetry ? `${lastTelemetry.mode} | ${lastTelemetry.robot} | ${lastTelemetry.warning} | Lab: ${lastTelemetry.lab === 1 ? 'ACTIVE — MOTORS LOCKED' : 'inactive'} | Motor PWM L/R: ${lastTelemetry.leftPwm}/${lastTelemetry.rightPwm}` : 'DISCONNECTED'),
+      'System Status: ' + (lastTelemetry ? `${lastTelemetry.mode} | ${lastTelemetry.robot} | ${lastTelemetry.warning}` : 'DISCONNECTED'),
       '',
       '--- DIAGNOSTIC TEST RESULTS ---',
       'Servo: ' + diagResults.servo,
@@ -2171,7 +2134,6 @@ function exportLog(fmt) {
 
 let settingsInit = false;
 let safeDistLimit = 40;
-let radarRangeCm = 200;
 let everConnected = false;
 let failCount = 0;
 let estopActive = false;
@@ -2190,7 +2152,7 @@ function updateRadarBlip(cmdAngle, measAngle, distCm, valid) {
   radarAngle = cmdAngle;
   if (!valid) return;
   const a = Math.round(measAngle / 5) * 5;
-  if (distCm > 0 && distCm <= 400.0) {
+  if (distCm > 0 && distCm <= 100.0) {
     radarBlips[a] = { dist: distCm, alpha: 1.0 };
   } else {
     delete radarBlips[a];
@@ -2201,7 +2163,7 @@ function renderRadar() {
   const w = canvas.width, h = canvas.height;
   const cx = w / 2, cy = h - 12;
   const maxR = h - 26;
-  const maxCm = radarRangeCm;
+  const maxCm = 100.0;
 
   const ringCol = cssVar('--radar-ring');
   const cautCol = cssVar('--radar-caution');
@@ -2213,13 +2175,12 @@ function renderRadar() {
 
   ctx.clearRect(0, 0, w, h);
 
-  // Radar visual range is independent of the obstacle safety threshold.
-  const ringStep = maxCm <= 100 ? 20 : 50;
-  for (let cm = ringStep; cm <= maxCm; cm += ringStep) {
+  // 170-degree active scan arc (5° to 175°), 20-100cm rings
+  for (let cm = 20; cm <= 100; cm += 20) {
     const r = (cm / maxCm) * maxR;
     ctx.beginPath();
     ctx.arc(cx, cy, r, Math.PI + (5 * Math.PI / 180), Math.PI * 2 - (5 * Math.PI / 180), false);
-    ctx.strokeStyle = cm === safeDistLimit ? cautCol : ringCol;
+    ctx.strokeStyle = cm === 40 ? cautCol : ringCol;
     ctx.lineWidth = 1;
     ctx.stroke();
 
@@ -2250,7 +2211,7 @@ function renderRadar() {
     b.alpha -= reduceMotion ? 0.01 : 0.005;
     if (b.alpha <= 0.02) { delete radarBlips[key]; continue; }
     const rad = (parseFloat(key) * Math.PI) / 180;
-    const dr = (Math.min(b.dist, maxCm) / maxCm) * maxR;
+    const dr = (b.dist / maxCm) * maxR;
     const ox = cx + Math.cos(rad) * dr;
     const oy = cy - Math.sin(rad) * dr;
     const rgb = b.dist <= 20 ? dangRgb : normRgb;
@@ -2322,8 +2283,6 @@ async function refresh() {
     setConnState('connected');
 
     if (d.safeDist) safeDistLimit = d.safeDist;
-    if (d.radarRange) { radarRangeCm=d.radarRange; document.getElementById('selRadar').value=d.radarRange; }
-    if (d.scanRange) document.getElementById('selScan').value=d.scanRange;
 
     document.getElementById('gas').innerText = d.gas;
     const gSub = document.getElementById('gasSub');
@@ -2358,7 +2317,7 @@ async function refresh() {
     const mAng = d.measAngle !== undefined ? d.measAngle : ang;
     const echoOk = (d.echoValid === 1);
     const rText = echoOk ? dv.toFixed(0) + ' cm' : 'No Echo';
-    document.getElementById('radarRead').innerText = ang + '° · ' + (echoOk && dv > radarRangeCm ? rText + ' · Off scale' : rText);
+    document.getElementById('radarRead').innerText = ang + '° · ' + rText;
     updateRadarBlip(ang, mAng, dv, echoOk);
 
     document.getElementById('btnManual').className = 'mode-btn' + (d.mode === 'MANUAL' ? ' active' : '');
@@ -2368,10 +2327,7 @@ async function refresh() {
     if (estopActive && d.robot === 'STOPPED') {
       stEl.innerText = 'EMERGENCY STOP';
       stEl.className = 'state-bar estop';
-    } else if (d.lab === 1) {
-      estopActive = false;
-      stEl.innerText = 'EXIT AAROH LAB TO DRIVE';
-      stEl.className = 'state-bar warn';
+      addEvent('SAFETY', 'Emergency Stop', 'CONFIRMED', 'crit', 'E-STOP activated by user');
     } else {
       estopActive = false;
       stEl.innerText = (d.mode === 'AUTO' && d.robot === 'STOPPED') ? 'AUTONOMOUS' : d.robot;
@@ -2481,16 +2437,7 @@ async function refresh() {
 
 async function send(c) {
   if (c !== 'S') estopActive = false;
-  try {
-    const res = await fetch('/cmd?v=' + c);
-    if (!res.ok) {
-      const st = document.getElementById('robotState');
-      st.innerText = await res.text(); st.className = 'state-bar warn';
-    }
-  } catch (e) {
-    const st = document.getElementById('robotState');
-    st.innerText = 'CONTROL CONNECTION LOST'; st.className = 'state-bar warn';
-  }
+  try { await fetch('/cmd?v=' + c); } catch (e) {}
 }
 
 async function setMode(m) {
@@ -2503,7 +2450,6 @@ async function estop() {
     const res = await fetch('/estop');
     if (res.ok) {
       estopActive = true;
-      addEvent('SAFETY', 'Emergency Stop', 'CONFIRMED', 'crit', 'E-STOP activated by user');
       const stEl = document.getElementById('robotState');
       stEl.innerText = 'EMERGENCY STOP';
       stEl.className = 'state-bar estop';
@@ -2536,7 +2482,6 @@ document.querySelectorAll('.key[data-cmd]').forEach(btn => {
     e.preventDefault();
     clearHold();
     activeCmd = cmd;
-    if (btn.setPointerCapture && e.pointerId !== undefined) { try { btn.setPointerCapture(e.pointerId); } catch (_) {} }
     btn.classList.add('pressed');
     send(cmd);
     holdTimer = setInterval(() => {
@@ -2548,7 +2493,7 @@ document.querySelectorAll('.key[data-cmd]').forEach(btn => {
     if (btn.classList.contains('pressed')) {
       btn.classList.remove('pressed');
       clearHold();
-      setTimeout(() => send('S'), 220);
+      send('S');
     }
   };
   btn.addEventListener('pointerdown', start);
@@ -2587,11 +2532,11 @@ void setupWebServer() {
   server.on("/data", HTTP_GET, []() {
 
     lastDashboardContact = millis();
-    char buf[600];
+    char buf[440];
     snprintf(
       buf,
       sizeof(buf),
-      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d,\"leftPwm\":%d,\"rightPwm\":%d}",
+      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d}",
       gasValue,
       GAS_THRESHOLD,
       flameWarning ? "DETECTED" : "NORMAL",
@@ -2616,11 +2561,7 @@ void setupWebServer() {
       labActive ? 1 : 0,
       labServoMode,
       labLedMode,
-      labBuzzerMode,
-      scanRange,
-      radarRange,
-      currentLeft,
-      currentRight
+      labBuzzerMode
     );
 
     server.send(200, "application/json", buf);
@@ -2633,9 +2574,6 @@ void setupWebServer() {
 
     String command = server.arg("v");
 
-    if (introActive) {
-      stopMotors(); server.send(403, "text/plain", "Startup sequence active"); return;
-    }
     if (systemWarning) {
 
       stopMotors();
@@ -2746,10 +2684,6 @@ void setupWebServer() {
     String mode = server.arg("v");
 
     if (mode == "AUTO") {
-
-      if (introActive) {
-        server.send(403, "text/plain", "Startup sequence active"); return;
-      }
 
       stopLabTests();
 
@@ -2889,9 +2823,6 @@ void setupWebServer() {
 
   server.on("/settings", HTTP_GET, []() {
 
-    if (server.hasArg("scan")) scanRange=constrain(server.arg("scan").toInt(),90,170);
-    if (server.hasArg("radar")) radarRange=constrain(server.arg("radar").toInt(),50,300);
-
     if (server.hasArg("safe")) {
       SAFE_DISTANCE = constrain(server.arg("safe").toFloat(), 40.0, 100.0);
     }
@@ -3016,7 +2947,6 @@ void setup() {
   Serial.println("MQ-2 warm-up: 15 seconds");
 
   Serial.println("Autonomous navigation ready");
-  introStarted=millis(); introActive=true; robotStatus="STARTUP INTRO";
 
 }
 
@@ -3029,7 +2959,6 @@ void loop() {
   // WEB SERVER
 
   server.handleClient();
-  updateStartupIntro();
 
   // SENSOR MONITORING
 
@@ -3083,7 +3012,7 @@ void loop() {
 
   // SMOOTH RADAR SWEEP (ALWAYS ACTIVE IN MANUAL & AUTO WHEN ENABLED, PAUSED IN LAB)
 
-  if (!introActive && !systemWarning && !labActive && !automaticMode && radarSweepEnabled) {
+  if (!systemWarning && !labActive && !automaticMode && radarSweepEnabled) {
     updateRadarSweep();
   }
 
