@@ -2184,7 +2184,7 @@ function updateRadarBlip(cmdAngle, measAngle, distCm, valid) {
   const sampleKey = a + ':' + (good ? distCm.toFixed(1) : 'X');
   if (sampleKey === lastRadarSampleKey) return;
   lastRadarSampleKey = sampleKey;
-  if (good) radarBlips[a] = { dist: distCm };
+  if (good) radarBlips[a] = { dist: distCm, seenAt: performance.now() };
   else delete radarBlips[a];
 }
 
@@ -2235,20 +2235,25 @@ function renderRadar() {
     ctx.fillText(a + '°', cx + Math.cos(rad) * (maxR + 11), cy - Math.sin(rad) * (maxR + 11) + 3);
   });
 
-  // Keep measured range points separate; joining distant or noisy sonar
-  // returns creates false shapes between obstacles.
-  const samples = Object.keys(radarBlips).map(key => ({ angle: Number(key), dist: radarBlips[key].dist })).sort((a,b) => a.angle-b.angle);
+  // Show real range returns as separate, fading points. Hide points outside
+  // the selected scale instead of clamping them to the radar edge.
+  const samples = Object.keys(radarBlips).map(key => ({ angle: Number(key), ...radarBlips[key] })).sort((a,b) => a.angle-b.angle);
   for (const sample of samples) {
     const b=sample;
+    const age=performance.now()-b.seenAt;
+    const fadeStartMs=5000, expireMs=14000;
+    if(age>=expireMs){ delete radarBlips[sample.angle]; continue; }
+    if(b.dist>maxCm) continue;
+    const opacity=1-Math.max(0,(age-fadeStartMs)/(expireMs-fadeStartMs));
     const rad = (sample.angle * Math.PI) / 180;
-    const dr = (Math.min(b.dist, maxCm) / maxCm) * maxR;
+    const dr = (b.dist / maxCm) * maxR;
     const ox = cx + Math.cos(rad) * dr;
     const oy = cy - Math.sin(rad) * dr;
     const rgb = b.dist <= safeDistLimit ? dangRgb : normRgb;
 
     ctx.beginPath();
-    ctx.arc(ox, oy, 5, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${rgb}, 0.95)`;
+    ctx.arc(ox, oy, 3 + opacity * 2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${rgb}, ${(opacity * 0.95).toFixed(2)})`;
     ctx.fill();
   }
 
