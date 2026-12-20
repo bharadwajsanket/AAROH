@@ -966,7 +966,16 @@ void autonomousNavigation() {
   int direction=0;
   if (rs && ls) direction=(right>=left)?1:-1;
   else if(rs) direction=1; else if(ls) direction=-1;
-  if(failedTurnDirection && direction==failedTurnDirection) direction=0;
+  // A timed pivot can still be attempted when both side pings are unknown;
+  // this does not mark either side clear. Forward motion still requires a
+  // separate valid centre verification after the turn.
+  if (!direction && right < 0 && left < 0) direction = random(0, 2) ? 1 : -1;
+  else if (!direction && right < 0 && left <= SIDE_SAFE_DISTANCE) direction = 1;
+  else if (!direction && left < 0 && right <= SIDE_SAFE_DISTANCE) direction = -1;
+  if(failedTurnDirection && direction==failedTurnDirection) {
+    if (right < 0 && left < 0) direction = -direction;
+    else direction=0;
+  }
   if(!direction){stopMotors();robotStatus="NO VERIFIED CLEAR SIDE";failedTurnDirection=0;lastFailedTurnMs=millis();return;}
   lastAutoTurnAngle = random(90, 181);
   unsigned long turnDuration = (unsigned long)(lastAutoTurnAngle * AUTO_TURN_MS_PER_DEG);
@@ -2162,6 +2171,7 @@ const ctx = canvas.getContext('2d');
 let radarAngle = 90;
 let prevSweepAngle = 90;
 const radarBlips = {};
+let lastRadarSampleKey = '';
 
 function cssVar(name) {
   return getComputedStyle(rootEl).getPropertyValue(name).trim();
@@ -2169,13 +2179,13 @@ function cssVar(name) {
 
 function updateRadarBlip(cmdAngle, measAngle, distCm, valid) {
   radarAngle = cmdAngle;
-  if (!valid) return;
-  const a = Math.round(measAngle / 5) * 5;
-  if (distCm > 0 && distCm <= 400.0) {
-    radarBlips[a] = { dist: distCm, alpha: 1.0 };
-  } else {
-    delete radarBlips[a];
-  }
+  const a = Math.max(5, Math.min(175, Math.round(measAngle)));
+  const good = valid && distCm > 0 && distCm <= 400.0;
+  const sampleKey = a + ':' + (good ? distCm.toFixed(1) : 'X');
+  if (sampleKey === lastRadarSampleKey) return;
+  lastRadarSampleKey = sampleKey;
+  if (good) radarBlips[a] = { dist: distCm };
+  else delete radarBlips[a];
 }
 
 function renderRadar() {
@@ -2225,25 +2235,31 @@ function renderRadar() {
     ctx.fillText(a + '°', cx + Math.cos(rad) * (maxR + 11), cy - Math.sin(rad) * (maxR + 11) + 3);
   });
 
-  // Persistent fading blips
-  for (const key in radarBlips) {
-    const b = radarBlips[key];
-    b.alpha -= reduceMotion ? 0.01 : 0.005;
-    if (b.alpha <= 0.02) { delete radarBlips[key]; continue; }
-    const rad = (parseFloat(key) * Math.PI) / 180;
+  // Keep the latest real sample at each angle until that angle is sampled
+  // again. Connect only adjacent measured returns to make walls readable.
+  const samples = Object.keys(radarBlips).map(key => ({ angle: Number(key), dist: radarBlips[key].dist })).sort((a,b) => a.angle-b.angle);
+  for (let i=0; i<samples.length-1; i++) {
+    const a=samples[i], b=samples[i+1];
+    if (b.angle-a.angle > 6) continue;
+    const ar=a.angle*Math.PI/180, br=b.angle*Math.PI/180;
+    const ad=Math.min(a.dist,maxCm)/maxCm*maxR, bd=Math.min(b.dist,maxCm)/maxCm*maxR;
+    ctx.beginPath();
+    ctx.moveTo(cx+Math.cos(ar)*ad,cy-Math.sin(ar)*ad);
+    ctx.lineTo(cx+Math.cos(br)*bd,cy-Math.sin(br)*bd);
+    ctx.strokeStyle=`rgba(${a.dist<=40||b.dist<=40?dangRgb:normRgb},0.72)`;
+    ctx.lineWidth=5; ctx.lineCap='round'; ctx.stroke();
+  }
+  for (const sample of samples) {
+    const b=sample;
+    const rad = (sample.angle * Math.PI) / 180;
     const dr = (Math.min(b.dist, maxCm) / maxCm) * maxR;
     const ox = cx + Math.cos(rad) * dr;
     const oy = cy - Math.sin(rad) * dr;
-    const rgb = b.dist <= 20 ? dangRgb : normRgb;
-
-    ctx.beginPath();
-    ctx.arc(ox, oy, 7, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${rgb}, ${(b.alpha * 0.22).toFixed(2)})`;
-    ctx.fill();
+    const rgb = b.dist <= safeDistLimit ? dangRgb : normRgb;
 
     ctx.beginPath();
     ctx.arc(ox, oy, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${rgb}, ${b.alpha.toFixed(2)})`;
+    ctx.fillStyle = `rgba(${rgb}, 0.95)`;
     ctx.fill();
   }
 
