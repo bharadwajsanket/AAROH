@@ -2113,7 +2113,7 @@ function exportLog(fmt) {
     project: 'AAROH Rover Diagnostics',
     exportedAt: now,
     sessionStart: sessionStart,
-    systemStatus: lastTelemetry ? { mode: lastTelemetry.mode, robot: lastTelemetry.robot, warning: lastTelemetry.warning } : 'DISCONNECTED',
+    systemStatus: lastTelemetry ? { mode: lastTelemetry.mode, robot: lastTelemetry.robot, warning: lastTelemetry.warning, lab: lastTelemetry.lab === 1 ? 'ACTIVE — MOTORS LOCKED' : 'INACTIVE', leftPwm: lastTelemetry.leftPwm, rightPwm: lastTelemetry.rightPwm } : 'DISCONNECTED',
     diagnosticResults: diagResults,
     sensorStatus: lastTelemetry ? {
       gasFiltered: lastTelemetry.gas,
@@ -2138,7 +2138,7 @@ function exportLog(fmt) {
       'AAROH ROVER — SESSION DIAGNOSTIC REPORT',
       'Exported: ' + now,
       'Session Start: ' + sessionStart,
-      'System Status: ' + (lastTelemetry ? `${lastTelemetry.mode} | ${lastTelemetry.robot} | ${lastTelemetry.warning}` : 'DISCONNECTED'),
+      'System Status: ' + (lastTelemetry ? `${lastTelemetry.mode} | ${lastTelemetry.robot} | ${lastTelemetry.warning} | Lab: ${lastTelemetry.lab === 1 ? 'ACTIVE — MOTORS LOCKED' : 'inactive'} | Motor PWM L/R: ${lastTelemetry.leftPwm}/${lastTelemetry.rightPwm}` : 'DISCONNECTED'),
       '',
       '--- DIAGNOSTIC TEST RESULTS ---',
       'Servo: ' + diagResults.servo,
@@ -2368,7 +2368,10 @@ async function refresh() {
     if (estopActive && d.robot === 'STOPPED') {
       stEl.innerText = 'EMERGENCY STOP';
       stEl.className = 'state-bar estop';
-      addEvent('SAFETY', 'Emergency Stop', 'CONFIRMED', 'crit', 'E-STOP activated by user');
+    } else if (d.lab === 1) {
+      estopActive = false;
+      stEl.innerText = 'EXIT AAROH LAB TO DRIVE';
+      stEl.className = 'state-bar warn';
     } else {
       estopActive = false;
       stEl.innerText = (d.mode === 'AUTO' && d.robot === 'STOPPED') ? 'AUTONOMOUS' : d.robot;
@@ -2500,6 +2503,7 @@ async function estop() {
     const res = await fetch('/estop');
     if (res.ok) {
       estopActive = true;
+      addEvent('SAFETY', 'Emergency Stop', 'CONFIRMED', 'crit', 'E-STOP activated by user');
       const stEl = document.getElementById('robotState');
       stEl.innerText = 'EMERGENCY STOP';
       stEl.className = 'state-bar estop';
@@ -2583,11 +2587,11 @@ void setupWebServer() {
   server.on("/data", HTTP_GET, []() {
 
     lastDashboardContact = millis();
-    char buf[520];
+    char buf[600];
     snprintf(
       buf,
       sizeof(buf),
-      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d}",
+      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d,\"leftPwm\":%d,\"rightPwm\":%d}",
       gasValue,
       GAS_THRESHOLD,
       flameWarning ? "DETECTED" : "NORMAL",
@@ -2614,7 +2618,9 @@ void setupWebServer() {
       labLedMode,
       labBuzzerMode,
       scanRange,
-      radarRange
+      radarRange,
+      currentLeft,
+      currentRight
     );
 
     server.send(200, "application/json", buf);
