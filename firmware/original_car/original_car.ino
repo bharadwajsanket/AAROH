@@ -163,7 +163,8 @@ bool centerValid = false;
 bool rightValid = false;
 bool autoUTurnConsumed = false;
 // 0=not calibrated, 1=175 degrees faces left, 2=175 degrees faces right.
-int servoOrientation = 0;
+// Established chassis convention: 175 degrees is the left side.
+
 int scanRange = 170;
 int radarRange = 200;
 int failedTurnDirection = 0;
@@ -200,16 +201,24 @@ bool buzzerState = false;
 bool introActive = false;
 unsigned long introStarted = 0;
 int introPhase = -1;
+int introTargetAngle = CENTER_ANGLE;
+unsigned long introServoStepAt = 0;
 
 void updateStartupIntro() {
   if (!introActive) return;
-  if (systemWarning || millis()-introStarted >= 2400) {
+  if (systemWarning || millis()-introStarted >= 3000) {
     introActive=false; noTone(BUZZER_PIN); digitalWrite(LED_PIN, LOW); setScannerAngle(CENTER_ANGLE,"INTRO_DONE"); return;
   }
-  static const int angles[]={130,50,130,90};
-  static const int notes[]={523,659,784,1047};
-  int phase=(millis()-introStarted)/550;
-  if(phase!=introPhase){ introPhase=phase; if(phase<4){setScannerAngle(angles[phase],"INTRO");tone(BUZZER_PIN,notes[phase],180);digitalWrite(LED_PIN,(phase%2)?LOW:HIGH);} }
+  static const int angles[]={125,55,125,55,90};
+  static const int notes[]={523,587,659,784,1047};
+  int phase=(millis()-introStarted)/600;
+  if(phase!=introPhase){ introPhase=phase; if(phase<5){introTargetAngle=angles[phase];tone(BUZZER_PIN,notes[phase],430);digitalWrite(LED_PIN,HIGH);} }
+  if ((millis()-introStarted)%600 >= 440) digitalWrite(LED_PIN,LOW);
+  if (millis()-introServoStepAt>=16) {
+    introServoStepAt=millis();
+    if(currentServoAngle<introTargetAngle) setScannerAngle(min(currentServoAngle+1,introTargetAngle),"INTRO");
+    else if(currentServoAngle>introTargetAngle) setScannerAngle(max(currentServoAngle-1,introTargetAngle),"INTRO");
+  }
 }
 
 // Lab / Diagnostics State (RAM-only, zero flash storage)
@@ -752,15 +761,15 @@ void updateLabDiagnostics() {
     if (labServoMode == 4) {
       int minA = min(LEFT_ANGLE, RIGHT_ANGLE);
       int maxA = max(LEFT_ANGLE, RIGHT_ANGLE);
-      int nextA = currentServoAngle + (labServoSweepDir * 2);
+      int nextA = currentServoAngle + labServoSweepDir;
       if (nextA >= maxA) { nextA = maxA; labServoSweepDir = -1; }
       else if (nextA <= minA) { nextA = minA; labServoSweepDir = 1; }
       setScannerAngle(nextA, "LAB_SWEEP");
     } else {
       if (currentServoAngle < labServoTarget) {
-        setScannerAngle(min(currentServoAngle + 2, labServoTarget));
+        setScannerAngle(min(currentServoAngle + 1, labServoTarget));
       } else if (currentServoAngle > labServoTarget) {
-        setScannerAngle(max(currentServoAngle - 2, labServoTarget));
+        setScannerAngle(max(currentServoAngle - 1, labServoTarget));
       } else {
         labServoMode = 0;
       }
@@ -865,7 +874,7 @@ void updateRadarSweep() {
   }
   lastSweepTime = millis();
 
-  int nextAngle = currentServoAngle + (sweepDir * 3);
+  int nextAngle = currentServoAngle + sweepDir;
   int halfRange = scanRange / 2;
   int minA = CENTER_ANGLE - halfRange;
   int maxA = CENTER_ANGLE + halfRange;
@@ -942,11 +951,6 @@ void autonomousNavigation() {
     moveForward();
     return;
   }
-  if (servoOrientation == 0) {
-    stopMotors();
-    robotStatus = "SET SERVO ORIENTATION";
-    return;
-  }
   if (failedTurnDirection != 0 && millis() - lastFailedTurnMs < 1500) {
     stopMotors(); robotStatus = "REASSESSING PATH"; return;
   }
@@ -957,11 +961,15 @@ void autonomousNavigation() {
   stopMotors();
   int half = scanRange / 2;
   int low = CENTER_ANGLE - half, high = CENTER_ANGLE + half;
-  int rightAngle = (servoOrientation == 1) ? low : high;
-  int leftAngle = (servoOrientation == 1) ? high : low;
+  int rightAngle = low;
+  int leftAngle = high;
   auto scanSide = [&](int angle) -> float {
-    setScannerAngle(angle, "AUTO_SCAN");
-    if (!serviceRobot(450)) return -1;
+    while(currentServoAngle!=angle) {
+      int next=currentServoAngle+(angle>currentServoAngle?1:-1);
+      setScannerAngle(next,"AUTO_SCAN");
+      if(!serviceRobot(16)) return -1;
+    }
+    if (!serviceRobot(220)) return -1;
     float vals[3]; int n=0;
     for (int i=0;i<3;i++) {
       float d=getDistance();
@@ -1889,7 +1897,6 @@ const char dashboard[] PROGMEM = R"rawliteral(
 
     <div class="sec-title">Safety &amp; Radar</div>
     <div class="group">
-      <div class="row"><label class="row-label" for="selOrientation">Servo orientation</label><select id="selOrientation" onchange="saveSetting('orientation', this.value)"><option value="0">Not calibrated</option><option value="1">175° faces left</option><option value="2">175° faces right</option></select></div>
       <div class="row"><label class="row-label" for="selScan">Autonomous scan width</label><select id="selScan" onchange="saveSetting('scan', this.value)"><option>90</option><option>120</option><option>150</option><option value="170" selected>170</option></select></div>
       <div class="row"><label class="row-label" for="selRadar">Radar display range</label><select id="selRadar" onchange="saveSetting('radar', this.value)"><option>50</option><option>100</option><option>150</option><option value="200" selected>200</option><option>250</option><option>300</option></select></div>
       <div class="row">
@@ -2317,7 +2324,6 @@ async function refresh() {
     if (d.safeDist) safeDistLimit = d.safeDist;
     if (d.radarRange) { radarRangeCm=d.radarRange; document.getElementById('selRadar').value=d.radarRange; }
     if (d.scanRange) document.getElementById('selScan').value=d.scanRange;
-    if (d.orientation !== undefined) document.getElementById('selOrientation').value=d.orientation;
 
     document.getElementById('gas').innerText = d.gas;
     const gSub = document.getElementById('gasSub');
@@ -2472,7 +2478,16 @@ async function refresh() {
 
 async function send(c) {
   if (c !== 'S') estopActive = false;
-  try { await fetch('/cmd?v=' + c); } catch (e) {}
+  try {
+    const res = await fetch('/cmd?v=' + c);
+    if (!res.ok) {
+      const st = document.getElementById('robotState');
+      st.innerText = await res.text(); st.className = 'state-bar warn';
+    }
+  } catch (e) {
+    const st = document.getElementById('robotState');
+    st.innerText = 'CONTROL CONNECTION LOST'; st.className = 'state-bar warn';
+  }
 }
 
 async function setMode(m) {
@@ -2517,6 +2532,7 @@ document.querySelectorAll('.key[data-cmd]').forEach(btn => {
     e.preventDefault();
     clearHold();
     activeCmd = cmd;
+    if (btn.setPointerCapture && e.pointerId !== undefined) { try { btn.setPointerCapture(e.pointerId); } catch (_) {} }
     btn.classList.add('pressed');
     send(cmd);
     holdTimer = setInterval(() => {
@@ -2528,7 +2544,7 @@ document.querySelectorAll('.key[data-cmd]').forEach(btn => {
     if (btn.classList.contains('pressed')) {
       btn.classList.remove('pressed');
       clearHold();
-      send('S');
+      setTimeout(() => send('S'), 220);
     }
   };
   btn.addEventListener('pointerdown', start);
@@ -2571,7 +2587,7 @@ void setupWebServer() {
     snprintf(
       buf,
       sizeof(buf),
-      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"orientation\":%d,\"scanRange\":%d,\"radarRange\":%d}",
+      "{\"gas\":%d,\"threshold\":%d,\"flame\":\"%s\",\"warning\":\"%s\",\"mode\":\"%s\",\"robot\":\"%s\",\"angle\":%d,\"measAngle\":%d,\"servoCmd\":\"%s\",\"servoAtt\":%d,\"dist\":%.1f,\"safeDist\":%.0f,\"maxSpeed\":%d,\"turnSpeed\":%d,\"sweep\":%d,\"brake\":%d,\"buzz\":%d,\"gasRaw\":%d,\"echoUs\":%lu,\"echoValid\":%d,\"flameRaw\":%d,\"lab\":%d,\"labServo\":%d,\"labLed\":%d,\"labBuzz\":%d,\"scanRange\":%d,\"radarRange\":%d}",
       gasValue,
       GAS_THRESHOLD,
       flameWarning ? "DETECTED" : "NORMAL",
@@ -2597,7 +2613,6 @@ void setupWebServer() {
       labServoMode,
       labLedMode,
       labBuzzerMode,
-      servoOrientation,
       scanRange,
       radarRange
     );
@@ -2726,8 +2741,8 @@ void setupWebServer() {
 
     if (mode == "AUTO") {
 
-      if (introActive || servoOrientation == 0) {
-        server.send(403, "text/plain", introActive ? "Startup sequence active" : "Set servo orientation in Settings first"); return;
+      if (introActive) {
+        server.send(403, "text/plain", "Startup sequence active"); return;
       }
 
       stopLabTests();
@@ -2868,7 +2883,6 @@ void setupWebServer() {
 
   server.on("/settings", HTTP_GET, []() {
 
-    if (server.hasArg("orientation") && !automaticMode && !labActive) servoOrientation=constrain(server.arg("orientation").toInt(),0,2);
     if (server.hasArg("scan")) scanRange=constrain(server.arg("scan").toInt(),90,170);
     if (server.hasArg("radar")) radarRange=constrain(server.arg("radar").toInt(),50,300);
 
